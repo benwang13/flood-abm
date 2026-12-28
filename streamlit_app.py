@@ -1020,10 +1020,12 @@ def _collect_params():
         ENABLE_THRESHOLD_HET=g("ENABLE_THRESHOLD_HET", D["ENABLE_THRESHOLD_HET"]),
     )
     try:
-        params["RETURN_PERIODS"] = [int(x) for x in
-                                    str(g("RETURN_PERIODS", "10,20,50,100")).split(",")]
-        params["FLOOD_LEVELS"] = [float(x) for x in
-                                  str(g("FLOOD_LEVELS", "0.1,0.2,0.4,0.6")).split(",")]
+        # Fall back to DEFAULTS (the values the Settings page displays) when the
+        # Settings page has not been opened yet in this session.
+        params["RETURN_PERIODS"] = [int(x) for x in str(g(
+            "RETURN_PERIODS", ",".join(str(x) for x in D["RETURN_PERIODS"]))).split(",")]
+        params["FLOOD_LEVELS"] = [float(x) for x in str(g(
+            "FLOOD_LEVELS", ",".join(str(x) for x in D["FLOOD_LEVELS"]))).split(",")]
     except Exception:
         params["RETURN_PERIODS"] = D["RETURN_PERIODS"]
         params["FLOOD_LEVELS"] = D["FLOOD_LEVELS"]
@@ -1288,9 +1290,10 @@ def _fig_adoption_flood(model):
     return fig
 
 
-def _fig_elevation_comparison(model):
-    """Retrofit rate by elevation tercile."""
-    agents = list(model.agents)
+def _elevation_tercile_groups(agents):
+    """Split agents into Low / Medium / High elevation terciles (by the 33rd
+    and 67th percentiles of z). Shared by the elevation figure and the
+    Sensitivity Explorer so both report identical tercile rates."""
     zs = np.array([a.z for a in agents])
     t1, t2 = np.percentile(zs, [33.33, 66.67])
     groups = {"Low": [], "Medium": [], "High": []}
@@ -1298,6 +1301,12 @@ def _fig_elevation_comparison(model):
         if a.z <= t1: groups["Low"].append(a)
         elif a.z <= t2: groups["Medium"].append(a)
         else: groups["High"].append(a)
+    return groups
+
+
+def _fig_elevation_comparison(model):
+    """Retrofit rate by elevation tercile."""
+    groups = _elevation_tercile_groups(list(model.agents))
     labels, rates = [], []
     for lab, g in groups.items():
         if g:
@@ -1571,6 +1580,486 @@ def _page_results():
         st.download_button("\u2b07\ufe0f Download full CSV", buf.getvalue(), fname,
                            "text/csv", use_container_width=True,
                            key="dl_full_csv")
+
+
+# ---------------------------------------------------------------------------
+# SENSITIVITY EXPLORER  (sweep one parameter, then scrub through it with a slider)
+# ---------------------------------------------------------------------------
+# Parameters that can be swept. Each entry:
+#   key -> (label, kind, default "from", default "to", input step, help text)
+# All other parameters are held at their current Settings values.
+SWEEPABLE = {
+    "LAMBDA_OBSERVATION": ("\u03bb_observation (per neighbour)", "float", 1.0, 5.0, 0.1,
+                           "Channel 2 base factor per newly-retrofitted connected neighbour."),
+    "LAMBDA_SIMILARITY": ("\u03bb_similarity max", "float", 1.0, 5.0, 0.1,
+                          "Channel 2 similarity cap (1 = similarity has no effect)."),
+    "DISTANCE_THRESHOLD": ("Distance threshold", "float", 0.05, 0.13, 0.01,
+                           "Households closer than this are network neighbours."),
+    "LAMBDA_FLOOD": ("\u03bb_flood (per flood)", "float", 1.05, 2.05, 0.05,
+                     "Channel 1 base factor per flood experienced."),
+    "LAMBDA_DAMAGE_MAX": ("\u03bb_damage max", "float", 1.0, 1.4, 0.05,
+                          "Channel 1 damage multiplier cap."),
+    "TOTAL_FAILURE_DEPTH": ("Total-failure depth", "float", 0.005, 0.025, 0.005,
+                            "Flood depth at which damage is total (D = 1)."),
+    "LAMBDA_INFO": ("\u03bb_info", "float", 1.0, 1.6, 0.05,
+                    "Channel 3 one-time factor for households with trusted information."),
+    "P_TRUSTED_INFO": ("Fraction with trusted information", "float", 0.0, 0.8, 0.05,
+                       "Share of households with a trusted information source."),
+    "INITIAL_BELIEF": ("Initial belief P(H\u2081)", "float", 0.1, 0.5, 0.05,
+                       "Prior probability of retrofitting."),
+    "PMT_THRESHOLD_LOW": ("\u03b8 minimum", "float", 0.82, 0.98, 0.01,
+                          "Lower bound of the threshold distribution (threshold heterogeneity on)."),
+    "PMT_THRESHOLD_HIGH": ("\u03b8 maximum", "float", 0.92, 1.0, 0.01,
+                           "Upper bound of the threshold distribution (threshold heterogeneity on)."),
+    "PMT_THRESHOLD_MEAN": ("Decision threshold \u03b8 (single value)", "float", 0.82, 0.98, 0.01,
+                           "Used only when threshold heterogeneity is off."),
+    "N_AGENTS": ("Number of agents", "int", 109, 309, 10,
+                 "Population size (the grid layout may round the final count)."),
+    "GRID_ROWS": ("Grid rows", "int", 1, 5, 1, "Neighbourhood rows along the coast."),
+    "GRID_COLS": ("Grid cols", "int", 1, 4, 1, "Neighbourhood columns inland."),
+    "N_CONNECTORS": ("Connectors", "int", 0, 4, 1, "Links between neighbourhoods."),
+    "N_CLASSES": ("Classes per attribute", "int", 2, 6, 1,
+                  "Fewer classes = neighbours more often identical."),
+    "N_ATTRIBUTES": ("Attributes per agent", "int", 1, 5, 1, "Attributes used for similarity."),
+    "NOISE_FACTOR": ("Elevation noise", "float", 0.0, 0.04, 0.01, "Micro-topography noise."),
+    "TIME_STEPS": ("Time steps", "int", 25, 125, 5, "Length of each simulation."),
+}
+
+# Outcomes recorded for every run: (column, label)
+SWEEP_METRICS = [
+    ("pct_retrofitted", "Retrofitted (% of all)"),
+    ("never_pct", "Never flooded & retrofitted (% of all)"),
+    ("flood14_pct", "Flooded 1\u20134 & retrofitted (% of all)"),
+    ("flood5_pct", "Flooded 5+ & retrofitted (% of all)"),
+    ("elev_low_pct", "Low elevation retrofit rate (%)"),
+    ("elev_med_pct", "Medium elevation retrofit rate (%)"),
+    ("elev_high_pct", "High elevation retrofit rate (%)"),
+    ("mean_belief", "Mean belief (final)"),
+    ("median_retrofit_step", "Median retrofit step"),
+]
+
+
+def _fmt_val(v, kind):
+    return str(int(round(v))) if kind == "int" else f"{float(v):g}"
+
+
+def _sweep_values(v_from, v_to, n, kind):
+    """Evenly spaced values from v_from to v_to (ints are rounded and de-duplicated)."""
+    vals = np.linspace(float(v_from), float(v_to), int(n))
+    if kind == "int":
+        return [int(v) for v in np.unique(np.round(vals).astype(int))]
+    return [float(v) for v in np.unique(np.round(vals, 4))]
+
+
+def _parse_seeds(text):
+    """'1, 2, 3' or '1-5' or a mix -> list of unique ints (order kept)."""
+    seeds = []
+    for tok in str(text).replace(";", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            seeds.extend(range(int(a), int(b) + 1))
+        else:
+            seeds.append(int(tok))
+    out = []
+    for s in seeds:
+        if s < 0:
+            raise ValueError("seeds must be 0 or larger")
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def _summarize_run(model, params):
+    """The numbers the explorer tracks for one finished run."""
+    agents = list(model.agents)
+    n = len(agents)
+    _, retro, _ = category_model_rates(agents, params["OBSERVED_BIN_EDGES"])
+    groups = _elevation_tercile_groups(agents)
+
+    def g_rate(g):
+        return 100.0 * sum(1 for a in g if a.is_retrofitted) / len(g) if g else np.nan
+
+    n_ret = sum(1 for a in agents if a.is_retrofitted)
+    steps = [a.retrofit_step for a in agents
+             if a.is_retrofitted and a.retrofit_step is not None]
+    mdf = model.get_model_dataframe()
+    return {
+        "n_agents": n, "n_retrofitted": n_ret,
+        "pct_retrofitted": 100.0 * n_ret / n if n else 0.0,
+        "never_n": retro[0], "flood14_n": retro[1], "flood5_n": retro[2],
+        "never_pct": 100.0 * retro[0] / n if n else 0.0,
+        "flood14_pct": 100.0 * retro[1] / n if n else 0.0,
+        "flood5_pct": 100.0 * retro[2] / n if n else 0.0,
+        "elev_low_pct": g_rate(groups["Low"]),
+        "elev_med_pct": g_rate(groups["Medium"]),
+        "elev_high_pct": g_rate(groups["High"]),
+        "mean_belief": float(mdf["mean_belief"].iloc[-1]),
+        "median_retrofit_step": float(np.median(steps)) if steps else np.nan,
+        "series": mdf["pct_retrofitted"].tolist(),
+    }
+
+
+def _render_run_figures(model, params, dpi=110):
+    """Draw the six Results figures for one run and keep them as PNG bytes, so
+    the model object itself can be discarded (keeps memory low)."""
+    m_rates, m_retro, m_sizes = category_model_rates(
+        list(model.agents), params["OBSERVED_BIN_EDGES"])
+    o_rates = params["OBSERVED_BIN_RATES"]
+    o_retro = params.get("OBSERVED_BIN_RETRO", [0, 0, 0])
+    o_sizes = params.get("OBSERVED_BIN_SIZES", [0, 0, 0])
+    makers = [
+        ("(a)  Adoption over time & flood levels", lambda: _fig_adoption_flood(model)),
+        ("(b)  Model vs observed", lambda: _fig_comparison(
+            model, m_rates, m_retro, m_sizes, o_rates, o_retro, o_sizes)),
+        ("(c)  Retrofit adoption by elevation", lambda: _fig_elevation_comparison(model)),
+        ("(d)  Bayesian belief evolution", lambda: _fig_belief_evolution(model)),
+        ("(e)  Social network", lambda: _fig_network(model)),
+        ("(f)  Spatial map \u2014 elevation & retrofit", lambda: _fig_spatial(model)),
+    ]
+    out = []
+    for title, make in makers:
+        fig = make()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+        plt.close(fig)
+        out.append((title, buf.getvalue()))
+    return out
+
+
+def _run_sweep(base_params, key, values, seeds, on_progress=None):
+    """Run the model for every (value, seed) pair. Everything except `key` and
+    the seed comes from base_params. Returns one record per run."""
+    runs = []
+    total = len(values) * len(seeds)
+    done = 0
+    for vi, v in enumerate(values):
+        for s in seeds:
+            if on_progress:
+                on_progress(done, total, v, s)
+            p = dict(base_params)
+            p[key] = v
+            p["RANDOM_SEED"] = int(s)
+            model = FloodAdaptationModel(p, seed=int(s))
+            model.run()
+            rec = _summarize_run(model, p)
+            rec.update(value=v, value_index=vi, seed=int(s))
+            rec["figures"] = _render_run_figures(model, p)
+            runs.append(rec)
+            del model
+            done += 1
+    if on_progress:
+        on_progress(done, total, None, None)
+    return runs
+
+
+def _sweep_frames(sweep):
+    """(raw runs table, per-value summary table) as DataFrames."""
+    kind = sweep["kind"]
+    raw = pd.DataFrame([{k: v for k, v in r.items() if k not in ("figures", "series")}
+                        for r in sweep["runs"]])
+    cols = [c for c, _ in SWEEP_METRICS]
+    raw_out = raw[["value", "seed", "n_agents", "n_retrofitted", "never_n",
+                   "flood14_n", "flood5_n"] + cols].copy()
+    raw_out.insert(0, "parameter", sweep["key"])
+    g = raw.groupby("value_index")
+    summ = pd.DataFrame({
+        "parameter": sweep["key"],
+        "value": [sweep["values"][i] for i in g.groups.keys()],
+        "runs": g.size().values,
+        "retrofitted_mean": g["pct_retrofitted"].mean().values,
+        "retrofitted_min": g["pct_retrofitted"].min().values,
+        "retrofitted_max": g["pct_retrofitted"].max().values,
+    })
+    for c in cols[1:]:
+        summ[c + "_mean"] = g[c].mean().values
+    if kind == "int":
+        raw_out["value"] = raw_out["value"].astype(int)
+        summ["value"] = summ["value"].astype(int)
+    return raw_out, summ
+
+
+def _survey_reference(params):
+    """Survey shares (% of all households) for the three flood groups + total."""
+    retro = params.get("OBSERVED_BIN_RETRO", [0, 0, 0])
+    n = sum(params.get("OBSERVED_BIN_SIZES", [0, 0, 0])) or 1
+    groups = [100.0 * k / n for k in retro]
+    return 100.0 * sum(retro) / n, groups
+
+
+def _fig_sweep_response(sweep, raw, cur_idx):
+    """Three response curves (mean line, min-max band across seeds): total
+    retrofitted, survey flood groups, and elevation terciles. A vertical line
+    marks the slider position; a dotted line marks the Settings value."""
+    x = np.array(sweep["values"], dtype=float)
+    g = raw.groupby("value_index")
+    obs_total, obs_groups = _survey_reference(sweep["base_params"])
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.3))
+
+    def curve(ax, col, color, lab):
+        mean = g[col].mean().values
+        lo, hi = g[col].min().values, g[col].max().values
+        ax.plot(x, mean, "-o", color=color, lw=2, ms=4, label=lab, zorder=3)
+        ax.fill_between(x, lo, hi, color=color, alpha=0.15, zorder=2)
+
+    curve(axes[0], "pct_retrofitted", CLR_SKY_DK, "Model (mean, min\u2013max)")
+    axes[0].axhline(obs_total, color=CLR_OBS, ls="--", lw=1.4,
+                    label=f"Survey ({obs_total:.1f}%)")
+    axes[0].set(title="Total retrofitted", ylabel="% of all households")
+
+    grp = [("never_pct", "Never flooded", "#0284c7"),
+           ("flood14_pct", "Flooded 1\u20134", "#22c55e"),
+           ("flood5_pct", "Flooded 5+", "#ef4444")]
+    for (col, lab, color), obs in zip(grp, obs_groups):
+        curve(axes[1], col, color, lab)
+        axes[1].axhline(obs, color=color, ls="--", lw=1, alpha=0.7)
+    axes[1].set(title="Retrofitted by flood experience\n(dashed = survey)",
+                ylabel="% of all households")
+
+    for col, lab, color in [("elev_low_pct", "Low", "#ef4444"),
+                            ("elev_med_pct", "Medium", "#f97316"),
+                            ("elev_high_pct", "High", "#22c55e")]:
+        curve(axes[2], col, color, f"{lab} elevation")
+    axes[2].set(title="Retrofit rate by elevation tercile", ylabel="% of tercile",
+                ylim=(0, 105))
+
+    base_v = sweep.get("base_value")
+    for ax in axes:
+        ax.axvline(x[cur_idx], color="black", lw=1.6, alpha=0.75, zorder=4)
+        if base_v is not None and x.min() <= float(base_v) <= x.max():
+            ax.axvline(float(base_v), color="gray", ls=":", lw=1.4, zorder=1)
+        ax.set_xlabel(sweep["label"])
+        ax.set_ylim(bottom=0)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8, loc="best")
+    fig.tight_layout()
+    return fig
+
+
+def _show_png(png):
+    import streamlit as st
+    try:
+        st.image(png, width="stretch")
+    except TypeError:
+        st.image(png, use_container_width=True)
+
+
+def _page_sweep():
+    import streamlit as st
+    S = st.session_state
+    if "_persist" not in S:
+        S["_persist"] = {}
+    _P = S["_persist"]
+
+    def _sync(key):
+        _P[key] = S[key]
+
+    st.markdown("## \U0001F39A\ufe0f Sensitivity Explorer")
+    st.markdown('<div class="tab-desc">Pick one parameter and a range. The model '
+                'is run once for every value \u00d7 seed, with every other '
+                'parameter held at its <b>Settings</b> value. Then drag the '
+                'slider to see how the numbers, curves and maps change \u2014 '
+                'no re-running or copying values by hand.</div>',
+                unsafe_allow_html=True)
+    if S.get("mode") == "Case Study":
+        st.info("The explorer runs in Research mode on the generated layout; "
+                "Case Study uploads are not used here.")
+
+    base = _collect_params()          # current Settings values
+    keys = list(SWEEPABLE)
+
+    # ---------------- set-up ----------------
+    with st.expander("Set up a sweep", expanded=("sweep" not in S)):
+        var_default = _P.get("sw_var", "LAMBDA_OBSERVATION")
+        c1, c2, c3, c4, c5 = st.columns([2.3, 1, 1, 1, 1.3])
+        with c1:
+            var = st.selectbox("Parameter to vary", keys,
+                               index=keys.index(var_default) if var_default in keys else 0,
+                               format_func=lambda k: SWEEPABLE[k][0],
+                               key="sw_var", on_change=_sync, args=("sw_var",))
+            _P["sw_var"] = var
+        label, kind, d_from, d_to, step, help_txt = SWEEPABLE[var]
+        k_from, k_to = f"sw_from_{var}", f"sw_to_{var}"
+        with c2:
+            if kind == "int":
+                v_from = st.number_input("From", value=int(_P.get(k_from, d_from)),
+                                         step=int(step), key=k_from,
+                                         on_change=_sync, args=(k_from,))
+            else:
+                v_from = st.number_input("From", value=float(_P.get(k_from, d_from)),
+                                         step=float(step), format="%.3f", key=k_from,
+                                         on_change=_sync, args=(k_from,))
+            _P[k_from] = v_from
+        with c3:
+            if kind == "int":
+                v_to = st.number_input("To", value=int(_P.get(k_to, d_to)),
+                                       step=int(step), key=k_to,
+                                       on_change=_sync, args=(k_to,))
+            else:
+                v_to = st.number_input("To", value=float(_P.get(k_to, d_to)),
+                                       step=float(step), format="%.3f", key=k_to,
+                                       on_change=_sync, args=(k_to,))
+            _P[k_to] = v_to
+        with c4:
+            n_vals = st.number_input("Number of values", min_value=2, max_value=25,
+                                     value=int(_P.get("sw_n", 5)), step=1,
+                                     key="sw_n", on_change=_sync, args=("sw_n",))
+            _P["sw_n"] = n_vals
+        with c5:
+            seeds_txt = st.text_input("Seeds", value=str(_P.get("sw_seeds", "1, 2, 3")),
+                                      key="sw_seeds", on_change=_sync, args=("sw_seeds",),
+                                      help="Comma-separated (1, 2, 3) or a range (1-5). "
+                                           "Each value is run once per seed and the "
+                                           "results are averaged.")
+            _P["sw_seeds"] = seeds_txt
+        st.caption(f"{help_txt} Current Settings value: "
+                   f"**{_fmt_val(base[var], kind)}**")
+
+        problems = []
+        try:
+            seeds = _parse_seeds(seeds_txt)
+            if not seeds:
+                problems.append("Enter at least one seed.")
+        except ValueError:
+            seeds = []
+            problems.append("Seeds must be whole numbers, e.g. 1, 2, 3 or 1-5.")
+        if v_to <= v_from:
+            problems.append("'To' must be larger than 'From'.")
+        values = _sweep_values(v_from, v_to, n_vals, kind) if v_to > v_from else []
+        n_runs = len(values) * len(seeds)
+        if values and seeds:
+            st.caption("Values: " + ", ".join(_fmt_val(v, kind) for v in values)
+                       + " \u00b7 Seeds: " + ", ".join(str(s) for s in seeds)
+                       + f" \u00b7 **{n_runs} runs**")
+        if n_runs > 150:
+            problems.append(f"{n_runs} runs is too many for one sweep (limit 150). "
+                            "Use fewer values or seeds.")
+        for msg in problems:
+            st.error(msg)
+        if not problems and n_runs > 60:
+            st.warning(f"{n_runs} runs may take a few minutes.")
+        go = st.button("\u25B6  Build sweep", type="primary", disabled=bool(problems),
+                       key="sw_build")
+
+    if go:
+        bar = st.progress(0.0)
+        status = st.empty()
+
+        def on_progress(done, total, v, s):
+            bar.progress(done / total)
+            if v is not None:
+                status.caption(f"Run {done + 1}/{total}: {label} = "
+                               f"{_fmt_val(v, kind)}, seed {s}")
+
+        try:
+            runs = _run_sweep(base, var, values, seeds, on_progress)
+        except Exception as e:
+            import traceback
+            st.error("The sweep failed. Details below.")
+            st.exception(e); st.code(traceback.format_exc())
+            return
+        S["sweep"] = dict(id=datetime.now().strftime("%H%M%S%f"), key=var,
+                          label=label, kind=kind, values=values, seeds=seeds,
+                          base_value=base[var], base_params=base, runs=runs)
+        bar.empty(); status.empty()
+        st.rerun()
+
+    sw = S.get("sweep")
+    if not sw:
+        st.info("No sweep yet. Choose a parameter and range above, then press "
+                "**Build sweep**.")
+        return
+
+    # ---------------- explore ----------------
+    values, seeds, kind, label = sw["values"], sw["seeds"], sw["kind"], sw["label"]
+    raw, summ = _sweep_frames(sw)
+    raw_i = pd.DataFrame([{k: v for k, v in r.items() if k not in ("figures", "series")}
+                          for r in sw["runs"]])
+
+    st.markdown(f"### {label}: {_fmt_val(values[0], kind)} \u2192 "
+                f"{_fmt_val(values[-1], kind)}")
+    st.caption(f"{len(values)} values \u00d7 {len(seeds)} seed(s) = {len(sw['runs'])} "
+               f"runs. Apart from {label} and the seed, every parameter is held at "
+               "the Settings values used when the sweep was built:")
+    chip_p = dict(sw["base_params"])
+    chip_p["RANDOM_SEED"] = ", ".join(str(s) for s in seeds)
+    _config_chips(chip_p)
+
+    fmt_vals = [_fmt_val(v, kind) for v in values]
+    try:
+        start = [float(v) for v in values].index(float(sw["base_value"]))
+    except ValueError:
+        start = 0
+    pos = st.select_slider(f"Slide to change {label}", options=list(range(len(values))),
+                           value=start, format_func=lambda i: fmt_vals[i],
+                           key=f"sw_pos_{sw['id']}")
+
+    cur = raw_i[raw_i["value_index"] == pos]
+    base_rows = raw_i[raw_i["value_index"] == start] if start != pos else None
+    obs_total, obs_groups = _survey_reference(sw["base_params"])
+    cards = [("Retrofitted", "pct_retrofitted", obs_total, "% of all"),
+             ("Never flooded", "never_pct", obs_groups[0], "% of all"),
+             ("Flooded 1\u20134", "flood14_pct", obs_groups[1], "% of all"),
+             ("Flooded 5+", "flood5_pct", obs_groups[2], "% of all"),
+             ("Medium elevation", "elev_med_pct", None, "% of tercile"),
+             ("High elevation", "elev_high_pct", None, "% of tercile")]
+    cols = st.columns(len(cards))
+    for col, (lab, c, obs, unit) in zip(cols, cards):
+        m, lo, hi = cur[c].mean(), cur[c].min(), cur[c].max()
+        parts = [unit]
+        if len(cur) > 1:
+            parts.append(f"seeds {lo:.1f}\u2013{hi:.1f}")
+        if obs is not None:
+            parts.append(f"survey {obs:.1f}")
+        if base_rows is not None:
+            d = m - base_rows[c].mean()
+            parts.append(f"<b>{d:+.1f}</b> vs {_fmt_val(values[start], kind)}")
+        sub = "<br>".join(parts)
+        col.markdown(f"<div class='cfg-card'><div class='lab'>{lab}</div>"
+                     f"<div class='val'>{m:.1f}%</div>"
+                     f"<div style='font-size:0.72rem;color:{CLR_MUTED};'>{sub}</div>"
+                     "</div>", unsafe_allow_html=True)
+    st.caption(f"Cards show the average over {len(cur)} seed(s) at "
+               f"{label} = {fmt_vals[pos]}.")
+
+    st.markdown("#### How the outcomes respond across the whole range")
+    fig = _fig_sweep_response(sw, raw_i, pos)
+    st.pyplot(fig); plt.close(fig)
+    st.caption("Line = average over seeds; shaded band = lowest to highest seed. "
+               "Solid vertical line = slider position; dotted line = the Settings value.")
+
+    st.markdown(f"#### Results figures at {label} = {fmt_vals[pos]}")
+    if len(seeds) > 1:
+        fig_seed = st.radio("Show the figures for seed", seeds, horizontal=True,
+                            key=f"sw_seed_{sw['id']}")
+    else:
+        fig_seed = seeds[0]
+    rec = next(r for r in sw["runs"] if r["value_index"] == pos and r["seed"] == fig_seed)
+    figs = rec["figures"]
+    for i in range(0, len(figs), 2):
+        col_l, col_r = st.columns(2)
+        for col, (title, png) in zip((col_l, col_r), figs[i:i + 2]):
+            with col:
+                st.markdown(f"#### {title}")
+                _show_png(png)
+
+    st.markdown("#### All sweep results")
+    t1, t2 = st.tabs(["Average per value", "Every run"])
+    with t1:
+        st.dataframe(summ.round(2), hide_index=True)
+        st.download_button("\u2b07\ufe0f Download averages (CSV)",
+                           summ.to_csv(index=False), f"sweep_{sw['key']}_summary.csv",
+                           "text/csv", key="sw_dl_summary")
+    with t2:
+        st.dataframe(raw.round(2), hide_index=True)
+        st.download_button("\u2b07\ufe0f Download every run (CSV)",
+                           raw.to_csv(index=False), f"sweep_{sw['key']}_runs.csv",
+                           "text/csv", key="sw_dl_runs")
+    if st.button("Clear this sweep", key="sw_clear"):
+        S.pop("sweep", None)
+        st.rerun()
 
 
 def _page_documentation():
@@ -2215,7 +2704,9 @@ def _page_home():
             f"border-left:3px solid {CLR_SKY};border-radius:6px;color:{CLR_MUTED};"
             "font-size:0.95rem;'>Use the left rail to get started: set "
             "parameters in <b>Settings</b>, press <b>Run Simulation</b>, and "
-            "view the six result figures under <b>Results</b>. Full methodology "
+            "view the six result figures under <b>Results</b>. To see how one "
+            "parameter changes the outcomes, sweep it with a slider in the "
+            "<b>Sensitivity Explorer</b>. Full methodology "
             "and references are in <b>Documentation</b>.</div>",
             unsafe_allow_html=True)
 
@@ -2254,8 +2745,9 @@ def _run_app():
     NAV_HOME = "\U0001F3E0  Home"
     NAV_SETTINGS = "\u2699\ufe0f  Settings"
     NAV_RESULTS = "\U0001F4CA  Results"
+    NAV_SWEEP = "\U0001F39A\ufe0f  Sensitivity Explorer"
     NAV_DOC = "\U0001F4D8  Documentation"
-    NAV_ORDER = [NAV_HOME, NAV_SETTINGS, NAV_RESULTS, NAV_DOC]
+    NAV_ORDER = [NAV_HOME, NAV_SETTINGS, NAV_RESULTS, NAV_SWEEP, NAV_DOC]
 
     # the run handler sets ss["pending_nav"] and we consume it here instead.)
     if ss.get("pending_nav"):
@@ -2392,6 +2884,8 @@ def _run_app():
         _page_documentation()
     elif nav == NAV_SETTINGS:
         _page_settings()
+    elif nav == NAV_SWEEP:
+        _page_sweep()
     else:
         _page_results()
 
