@@ -13,7 +13,7 @@ The app has four pages:
 
 ## Open it online
 
-**App link:** _add your Streamlit link here after deploying (see "Put your own copy online" below)_
+**App link (with the Sensitivity Explorer):** <https://flood-abm-with-slider.streamlit.app/>
 
 No installation is needed: open the link in any browser. The app asks for a password; ask the project team for it.
 
