@@ -13,35 +13,9 @@ The app has four pages:
 
 ## Open it online
 
-**App link:** _add your Streamlit link here after deploying (see "Put your own copy online" below)_
+**App link:** https://flood-abm-with-slider.streamlit.app/ 
 
 No installation is needed: open the link in any browser. The app asks for a password; ask the project team for it.
-
-## Run it on your own computer
-
-You need Python 3.10 or newer and git.
-
-**One-time setup**
-
-```bash
-git clone https://github.com/erfan-amini/flood-abm.git
-cd flood-abm
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-**Every time you want to open it**
-
-```bash
-cd flood-abm
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-streamlit run streamlit_app.py
-```
-
-The app opens at <http://localhost:8501>. Stop it with **Ctrl + C** in the terminal.
-
-If port 8501 is busy, run `streamlit run streamlit_app.py --server.port 8502` instead.
 
 ## Using the Sensitivity Explorer
 
